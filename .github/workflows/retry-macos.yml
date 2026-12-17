@@ -1,0 +1,45 @@
+name: Retry macOS runner allocation
+
+"on":
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+concurrency:
+  group: retry-macos-${{ github.event.workflow_run.id }}
+
+jobs:
+  retry:
+    if: github.event.workflow_run.run_attempt == 1 && github.event.workflow_run.conclusion != 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Retry macOS if GitHub could not assign a runner
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const repo = context.repo;
+            const run_id = context.payload.workflow_run.id;
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt, {
+              ...repo, run_id, attempt_number: 1,
+            });
+            const job = jobs.find(job => job.name === 'CI / macOS' &&
+              job.conclusion === 'cancelled' && !job.runner_id && !job.runner_name && job.steps.length === 0);
+            if (!job) return;
+
+            const annotations = await github.paginate(github.rest.checks.listAnnotations, {
+              ...repo, check_run_id: Number(job.check_run_url.split('/').pop()),
+            });
+            if (!annotations.some(annotation => annotation.annotation_level === 'failure' &&
+              annotation.message === 'The job was not acquired by Runner of type hosted even after multiple attempts')) return;
+
+            // A maintainer may already have retried this run.
+            const { data: run } = await github.rest.actions.getWorkflowRun({ ...repo, run_id });
+            if (run.run_attempt !== 1 || run.status !== 'completed') return;
+
+            await github.rest.actions.reRunJobForWorkflowRun({ ...repo, job_id: job.id });
+            core.info(`Requested a retry for macOS job ${job.id}`);
